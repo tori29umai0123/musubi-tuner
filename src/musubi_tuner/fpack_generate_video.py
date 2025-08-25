@@ -89,10 +89,222 @@ def parse_section_strings(input_string: str) -> dict[int, str]:
     return section_strings
 
 
+def parse_multi_frame_inference(input_string: str) -> list[int]:
+    """
+    Parse multi-frame inference parameter string.
+    
+    Args:
+        input_string: String in format "target_index=1,5,9" or similar
+        
+    Returns:
+        List of target indices as integers
+        
+    Examples:
+        "target_index=1,5,9" -> [1, 5, 9]
+        "target_index=3,6,9" -> [3, 6, 9]
+        "1,5,9" -> [1, 5, 9] (simplified format)
+    """
+    if not input_string or input_string.strip() == "":
+        return []
+    
+    target_indices = []
+    input_string = input_string.strip()
+    
+    # Check if it starts with "target_index="
+    if input_string.startswith("target_index="):
+        # Extract the values after "target_index="
+        values_str = input_string.split("=", 1)[1]
+    else:
+        # Assume it's just comma-separated values
+        values_str = input_string
+    
+    # Split the values by comma
+    target_index_values = values_str.split(",")
+    
+    # Convert to integers and validate
+    for value in target_index_values:
+        value = value.strip()
+        if value.isdigit():
+            index = int(value)
+            target_indices.append(index)
+        else:
+            logger.warning(f"Invalid target index value: '{value}', skipping")
+    
+    # Remove duplicates and sort
+    target_indices = sorted(list(set(target_indices)))
+    
+    if not target_indices:
+        logger.warning(f"No valid target indices found in: '{input_string}'")
+    else:
+        logger.info(f"Parsed target indices: {target_indices}")
+    
+    return target_indices
+
+
 class GenerationSettings:
     def __init__(self, device: torch.device, dit_weight_dtype: Optional[torch.dtype] = None):
         self.device = device
         self.dit_weight_dtype = dit_weight_dtype  # not used currently because model may be optimized
+
+
+def generate_multi_frame_inference(
+    args: argparse.Namespace,
+    gen_settings: GenerationSettings,
+    target_indices: list[int]
+) -> list[str]:
+    """
+    Generate multiple frames using different target indices.
+    Efficiently reuses LoRA-merged model and text encoders.
+    
+    Args:
+        args: Command line arguments
+        gen_settings: Generation settings
+        target_indices: List of target indices to generate
+        
+    Returns:
+        List of output file paths
+    """
+    device = gen_settings.device
+    output_paths = []
+    
+    logger.info(f"Multi-frame inference for target indices: {target_indices}")
+    logger.info(f"Loading and preparing base model + LoRA once for reuse...")
+    
+    # Load DiT model with LoRA merged once
+    model = load_dit_model(args, device)
+    
+    # Load text encoders once
+    tokenizer1, text_encoder1 = load_text_encoder1(args, args.fp8_llm, device)
+    tokenizer2, text_encoder2 = load_text_encoder2(args)
+    text_encoder2.to(device)
+    
+    # Load image encoders once
+    feature_extractor, image_encoder = load_image_encoders(args)
+    image_encoder.to(device)
+    
+    # Load VAE once
+    vae = load_vae(args.vae, args.vae_chunk_size, args.vae_spatial_tile_sample_min_size, device)
+    
+    # Prepare shared models dictionary for reuse
+    shared_models = {
+        "model": model,
+        "tokenizer1": tokenizer1,
+        "text_encoder1": text_encoder1,
+        "tokenizer2": tokenizer2, 
+        "text_encoder2": text_encoder2,
+        "feature_extractor": feature_extractor,
+        "image_encoder": image_encoder,
+        "conds_cache": {}  # Will be populated during first inference
+    }
+    
+    logger.info(f"Models loaded and ready for reuse across {len(target_indices)} target indices")
+    
+    # Generate for each target index
+    for i, target_index in enumerate(target_indices):
+        logger.info(f"Generating frame {i+1}/{len(target_indices)} for target index {target_index}")
+        
+        # Create modified args for this target index
+        args_copy = copy.deepcopy(args)
+        
+        # Set one_frame_inference with the specific target index
+        if args_copy.one_frame_inference:
+            # If existing one_frame_inference, append target_index
+            args_copy.one_frame_inference = f"{args_copy.one_frame_inference},target_index={target_index}"
+        else:
+            # Create new one_frame_inference with just target_index
+            args_copy.one_frame_inference = f"target_index={target_index}"
+        
+        logger.info(f"Using one_frame_inference: {args_copy.one_frame_inference}")
+        
+        # Generate latent for this target index using shared models
+        # This will reuse the LoRA-merged model and cached encodings
+        returned_vae, latent = generate(args_copy, gen_settings, shared_models)
+        
+        # Create output filename with target index suffix
+        original_base_name = getattr(args, 'original_base_name', None)
+        if original_base_name is None:
+            # Extract base name from image path or use default
+            if hasattr(args, 'image_path') and args.image_path:
+                original_base_name = os.path.splitext(os.path.basename(args.image_path))[0]
+            else:
+                original_base_name = "output"
+        
+        # Generate time flag and seed  
+        time_flag = get_time_flag()
+        seed = args.seed if args.seed is not None else 0
+        
+        # Create filename with target index
+        image_name = f"{time_flag}_{seed}_{original_base_name}_idx{target_index:03d}"
+        
+        # Save output with custom name (reuse VAE from generate)
+        output_path = save_single_frame_output(args, returned_vae, latent[0], device, image_name)
+        output_paths.append(output_path)
+        
+        logger.info(f"Saved frame for target index {target_index}: {output_path}")
+        
+        # Light memory cleanup between generations (keep models loaded)
+        if i < len(target_indices) - 1:
+            clean_memory_on_device(device)
+    
+    # Final cleanup - models will be cleaned up by caller or at end of program
+    logger.info(f"Multi-frame inference completed for all {len(target_indices)} target indices")
+    
+    return output_paths
+
+
+def save_single_frame_output(
+    args: argparse.Namespace,
+    vae: AutoencoderKLCausal3D,
+    latent: torch.Tensor,
+    device: torch.device,
+    custom_name: Optional[str] = None
+) -> str:
+    """
+    Save single frame output with custom filename using existing save functions.
+    
+    Args:
+        args: Command line arguments
+        vae: VAE model for decoding
+        latent: Latent tensor to decode
+        device: Device to use
+        custom_name: Custom filename (without extension)
+        
+    Returns:
+        Path to saved file
+    """
+    if not custom_name:
+        # Fallback to existing save_output function
+        save_output(args, vae, latent, device)
+        return f"{args.save_path or '.'}/output.png"
+    
+    # Use custom filename
+    save_path = args.save_path or "."
+    
+    # Decode latent using existing decode_latent function
+    total_latent_sections = 1  # Single frame
+    video = decode_latent(
+        args.latent_window_size, total_latent_sections, args.bulk_decode, vae, latent, device, True
+    )
+    
+    # video is CTHW format (batch dimension removed by decode_latent)
+    # Extract the single frame and save directly to avoid automatic numbering
+    frame = video[:, 0, :, :]  # Extract first (and only) frame: CHW
+    
+    # Normalize and convert to PIL Image
+    frame = (frame + 1.0) / 2.0  # -1,1 -> 0,1
+    frame = torch.clamp(frame, 0, 1)
+    
+    # Convert to PIL and save with exact custom name
+    pil_image = TF.to_pil_image(frame.cpu())
+    
+    # Create full path with .png extension
+    output_path = f"{save_path}/{custom_name}.png"
+    os.makedirs(save_path, exist_ok=True)
+    pil_image.save(output_path)
+    
+    logger.info(f"Saved single frame: {output_path}")
+    
+    return output_path
 
 
 def parse_args() -> argparse.Namespace:
@@ -157,6 +369,12 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="one frame inference, default is None, comma separated values from 'no_2x', 'no_4x', 'no_post', 'control_indices' and 'target_index'.",
+    )
+    parser.add_argument(
+        "--multi_frame_inference",
+        type=str,
+        default=None,
+        help="multi-frame inference mode, specify target indices like 'target_index=1,5,9' to generate multiple frames with different target indices",
     )
     parser.add_argument(
         "--control_image_path", type=str, default=None, nargs="*", help="path to control (reference) image for one frame inference."
@@ -2159,20 +2377,43 @@ def main():
         process_interactive(args)
 
     else:
-        # Single prompt mode (original behavior)
+        # Single prompt mode (original behavior) or Multi-frame inference mode
+        
+        # Check if multi-frame inference is requested
+        if args.multi_frame_inference:
+            # Parse target indices
+            target_indices = parse_multi_frame_inference(args.multi_frame_inference)
+            
+            if not target_indices:
+                logger.error(f"No valid target indices found in: {args.multi_frame_inference}")
+                return
+            
+            if len(target_indices) == 1:
+                logger.warning(f"Only one target index found. Consider using regular one_frame_inference instead.")
+            
+            # Multi-frame inference mode
+            gen_settings = get_generation_settings(args)
+            output_paths = generate_multi_frame_inference(args, gen_settings, target_indices)
+            
+            logger.info(f"Multi-frame inference completed. Generated {len(output_paths)} frames:")
+            for i, path in enumerate(output_paths):
+                logger.info(f"  Frame {i+1} (target_index={target_indices[i]}): {path}")
+        
+        else:
+            # Original single prompt mode
+            
+            # Generate latent
+            gen_settings = get_generation_settings(args)
+            # For single mode, precomputed data is None, shared_models is None.
+            # generate will load all necessary models (VAE, Text/Image Encoders, DiT).
+            returned_vae, latent = generate(args, gen_settings)
+            # print(f"Generated latent shape: {latent.shape}")
+            if args.save_merged_model:
+                return
 
-        # Generate latent
-        gen_settings = get_generation_settings(args)
-        # For single mode, precomputed data is None, shared_models is None.
-        # generate will load all necessary models (VAE, Text/Image Encoders, DiT).
-        returned_vae, latent = generate(args, gen_settings)
-        # print(f"Generated latent shape: {latent.shape}")
-        if args.save_merged_model:
-            return
-
-        # Save latent and video
-        # returned_vae from generate will be used for decoding here.
-        save_output(args, returned_vae, latent[0], device)
+            # Save latent and video
+            # returned_vae from generate will be used for decoding here.
+            save_output(args, returned_vae, latent[0], device)
 
     logger.info("Done!")
 

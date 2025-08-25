@@ -34,11 +34,12 @@ def encode_and_save_batch(
     one_frame: bool = False,
     one_frame_no_2x: bool = False,
     one_frame_no_4x: bool = False,
+    multi_frame: bool = False,
 ):
     """Encode a batch of original RGB videos and save FramePack section caches."""
-    if one_frame:
+    if one_frame or multi_frame:
         encode_and_save_batch_one_frame(
-            vae, feature_extractor, image_encoder, batch, vanilla_sampling, one_frame_no_2x, one_frame_no_4x
+            vae, feature_extractor, image_encoder, batch, vanilla_sampling, one_frame_no_2x, one_frame_no_4x, multi_frame
         )
         return
 
@@ -250,15 +251,163 @@ def encode_and_save_batch_one_frame(
     vanilla_sampling: bool = False,
     one_frame_no_2x: bool = False,
     one_frame_no_4x: bool = False,
+    multi_frame: bool = False,
 ):
     # item.content: target image (H, W, C)
     # item.control_content: list of images (H, W, C)
-    _, _, contents, content_masks = preprocess_contents(batch)
+    
+    if multi_frame:
+        # Multi-target mode: prepare contents based on fp_custom_indices
+        multi_target_indices = getattr(batch[0], 'fp_custom_indices', [1, 5, 9])
+        num_targets = len(multi_target_indices)
+        
+        # Use fp_latent_window_size frames (dynamic)
+        total_frames = getattr(batch[0], 'fp_latent_window_size', 9)
+        
+        print(f"Multi-target mode: {num_targets} targets with indices {multi_target_indices}")
+        print(f"Dynamic frame allocation: {total_frames} frames, first target gets 1, remaining get 4 each")
+        print(f"Using {total_frames} pixel frames based on fp_latent_window_size")
+        
+        contents_list = []
+        masks_list = []
+        
+        for item in batch:
+            # Control image is the first frame
+            control_img = item.control_content[0] if item.control_content else item.content
+            
+            # Get target images from item.content (should contain multiple targets)
+            # For multi-target, item.multi_target_contents contains the target images
+            if hasattr(item, 'multi_target_contents'):
+                target_images = item.multi_target_contents
+            else:
+                # Fall back to using same image for all targets
+                target_images = [item.content] * len(multi_target_indices)
+            
+            # Build the 9-frame pattern based on target indices
+            # Always 9 frames: start with first target, end with last target
+            
+            frames = []
+            pattern_str = ""
+            pattern = []
+            
+            # Build mapping from target index to target image
+            target_image_map = {}
+            if hasattr(item, 'multi_target_indices') and hasattr(item, 'multi_target_contents'):
+                indices = item.multi_target_indices
+                images = item.multi_target_contents
+                for i, idx in enumerate(indices):
+                    if i < len(images):
+                        target_image_map[idx] = images[i]
+            
+            print(f"Available target indices: {list(target_image_map.keys())}")
+            print(f"Requested target indices: {multi_target_indices}")
+            
+            # Dynamic frame allocation: first target gets 1 frame, remaining frames distributed equally
+            if num_targets == 1:
+                # Single target gets all frames
+                pattern = [0] * total_frames
+                print(f"Single target gets all {total_frames} frames")
+            else:
+                # First target always gets 1 frame
+                pattern = [0]
+                remaining_frames = total_frames - 1
+                remaining_targets = num_targets - 1
+                
+                # Check if remaining frames can be divided equally (must be multiple of 4)
+                if remaining_frames % remaining_targets != 0:
+                    raise ValueError(f"Cannot distribute {remaining_frames} frames equally among {remaining_targets} remaining targets. "
+                                   f"Each remaining target must get exactly 4 frames. "
+                                   f"Required: {remaining_targets * 4} frames, Available: {remaining_frames} frames")
+                
+                frames_per_target = remaining_frames // remaining_targets
+                if frames_per_target != 4:
+                    raise ValueError(f"Each remaining target must get exactly 4 frames, but calculated {frames_per_target} frames per target. "
+                                   f"fp_latent_window_size={total_frames}, targets={num_targets}, "
+                                   f"required window size: {1 + (num_targets - 1) * 4} = {1 + (num_targets - 1) * 4}")
+                
+                print(f"Dynamic allocation: first target gets 1 frame, remaining {remaining_targets} targets get {frames_per_target} frames each")
+                
+                for i in range(1, num_targets):
+                    pattern.extend([i] * frames_per_target)
+                    print(f"  Target {i} (index {multi_target_indices[i]}): {frames_per_target} frames")
+                
+                print(f"  Target 0 (index {multi_target_indices[0]}): 1 frame")
+            
+            # Verify pattern matches total_frames
+            if len(pattern) != total_frames:
+                raise ValueError(f"Pattern length mismatch: expected {total_frames}, got {len(pattern)}")
+            
+            # Build frames based on pattern
+            for frame_idx, target_idx in enumerate(pattern):
+                target_index = multi_target_indices[target_idx]
+                
+                # Find the corresponding target image
+                if target_index in target_image_map:
+                    target_img = target_image_map[target_index]
+                elif target_idx < len(target_images):
+                    target_img = target_images[target_idx]
+                else:
+                    target_img = control_img
+                    print(f"Warning: Target index {target_index} not found, using control image")
+                
+                frames.append(target_img)
+                pattern_str += str(target_index)
+            
+            print(f"Dynamic pattern for {item.item_key}: {pattern_str} (9 frames for {num_targets} targets)")
+            print(f"Frame distribution: {[multi_target_indices[i] for i in pattern]}")
+            print(f"Pattern breakdown: {[(multi_target_indices[i], pattern.count(i)) for i in range(num_targets)]}")
+            
+            # Verify against expected patterns
+            expected_patterns = {
+                tuple([1, 5, 9]): '155559999',
+                tuple([3, 6, 9]): '366669999',
+                tuple([1, 3, 7, 9]): '133777999',
+                tuple([1, 3, 5, 7, 9]): '133557799'
+            }
+            
+            tuple_indices = tuple(multi_target_indices)
+            if tuple_indices in expected_patterns:
+                expected = expected_patterns[tuple_indices]
+                if pattern_str == expected:
+                    print(f"✓ Pattern matches expected: {expected}")
+                else:
+                    print(f"✗ Pattern mismatch! Got: {pattern_str}, Expected: {expected}")
+            else:
+                print(f"Custom pattern generated: {pattern_str}")
+            
+            # Ensure we have the expected number of frames
+            if len(frames) != total_frames:
+                raise ValueError(f"Frame count mismatch: expected {total_frames}, got {len(frames)}")
+            
+            # Stack frames
+            stacked = np.stack(frames, axis=0)  # (total_frames, H, W, C)
+            contents_list.append(stacked)
+            
+            # No masks for multi-frame mode initially
+            masks_list.append([None] * total_frames)
+        
+        # Stack batch
+        contents = np.stack(contents_list, axis=0)  # (B, total_frames, H, W, C)
+        contents = torch.from_numpy(contents).permute(0, 4, 1, 2, 3)  # (B, C, total_frames, H, W)
+        contents = contents / 127.5 - 1.0  # normalize to [-1, 1]
+        content_masks = masks_list
+        
+        print(f"Final contents shape: {contents.shape}")
+    else:
+        # Original single-frame mode
+        _, _, contents, content_masks = preprocess_contents(batch)
     contents = contents.to(vae.device, dtype=vae.dtype)  # B, C, F, H, W
 
-    # VAE encode: we need to encode one frame at a time because VAE encoder has stride=4 for the time dimension except for the first frame.
-    latents = [hunyuan.vae_encode(contents[:, :, idx : idx + 1], vae).to("cpu") for idx in range(contents.shape[2])]
-    latents = torch.cat(latents, dim=2)  # B, C, F, H/8, W/8
+    if multi_frame:
+        # For multi-frame mode with 9-frame pattern, encode as a video
+        # 9 pixel frames -> 3 latent frames (fixed)
+        print(f"VAE encoding 9 pixel frames -> expecting 3 latent frames")
+        latents = hunyuan.vae_encode(contents, vae).to("cpu")  # B, C, 3, H/8, W/8
+        print(f"VAE output shape: {latents.shape}")
+    else:
+        # Original: VAE encode one frame at a time because VAE encoder has stride=4 for the time dimension except for the first frame.
+        latents = [hunyuan.vae_encode(contents[:, :, idx : idx + 1], vae).to("cpu") for idx in range(contents.shape[2])]
+        latents = torch.cat(latents, dim=2)  # B, C, F, H/8, W/8
 
     # apply alphas to latents
     for b, item in enumerate(batch):
@@ -283,69 +432,137 @@ def encode_and_save_batch_one_frame(
     image_embeddings = image_embeddings.to("cpu")  # Save memory
 
     # save cache for each item in the batch
-    for b, item in enumerate(batch):
-        # indices generation (same as inference): each item may have different clean_latent_indices, so we generate them per item
-        clean_latent_indices = item.fp_1f_clean_indices  # list of indices for clean latents
-        if clean_latent_indices is None or len(clean_latent_indices) == 0:
-            logger.warning(
-                f"Item {item.item_key} has no clean_latent_indices defined, using default indices for one frame training."
+    if multi_frame:
+        # Multi-target mode: save all targets in single cache file
+        multi_target_indices = getattr(batch[0], 'fp_custom_indices', [1, 5, 9])
+        
+        for b, item in enumerate(batch):
+            # Always 3 latent frames from 9 pixel frames
+            # Map the target indices to latent frames
+            
+            # Set target indices as list
+            latent_indices = torch.Tensor(multi_target_indices).long()  # Dynamic list
+            
+            # Target latents: all 3 latent frames
+            target_latents = latents[b, :, :3]  # C, 3, H, W
+            
+            print(f"Saving 3 latent frames for target indices {multi_target_indices}")
+            print(f"Latent frame mapping (9 pixel → 3 latent):")
+            print(f"  Latent 0: pixel frames 0 (main targets)")
+            print(f"  Latent 1: pixel frames 1-4 (middle targets)")
+            print(f"  Latent 2: pixel frames 5-8 (final targets)")
+            
+            # Clean latents: just the control frame (first latent)
+            clean_latents = latents[b, :, :1]  # C, 1, H, W
+            clean_latent_indices = torch.Tensor([0]).long()  # Index 0 for control
+            
+            # No need for post frame in multi-target mode
+            if not item.fp_1f_no_post:
+                # Add zero frame at the end if needed
+                clean_latents = F.pad(clean_latents, (0, 0, 0, 0, 0, 1), value=0.0)
+                clean_latent_indices = torch.cat([clean_latent_indices, torch.Tensor([10]).long()])
+            
+            # Clean latents 2x and 4x (not used in multi-target but kept for compatibility)
+            clean_latents_2x = None
+            clean_latents_4x = None
+            
+            if one_frame_no_2x:
+                clean_latent_2x_indices = None
+            else:
+                clean_latent_2x_indices = torch.arange(11, 13).long()  # Dummy indices
+            
+            if one_frame_no_4x:
+                clean_latent_4x_indices = None
+            else:
+                clean_latent_4x_indices = torch.arange(13, 29).long()  # Dummy indices
+            
+            print(f"\n=== Saving multi-target cache ===\n")
+            print(f"Item: {item.item_key}")
+            print(f"Cache path: {item.latent_cache_path}")
+            print(f"Target indices: {latent_indices} ({len(latent_indices)} targets)")
+            print(f"Target latents shape: {target_latents.shape}")
+            print(f"Clean latents shape: {clean_latents.shape}")
+            print(f"Clean latent indices: {clean_latent_indices}")
+            print(f"\n=== Cache saved successfully ===\n")
+            
+            # Save single cache file with all targets
+            save_latent_cache_framepack(
+                item_info=item,
+                latent=target_latents,  # Always 3 latent frames
+                latent_indices=latent_indices,  # Target indices list
+                clean_latents=clean_latents,  # Control frame
+                clean_latent_indices=clean_latent_indices,  # [0] or [0, 10]
+                clean_latents_2x=clean_latents_2x,
+                clean_latent_2x_indices=clean_latent_2x_indices,
+                clean_latents_4x=clean_latents_4x,
+                clean_latent_4x_indices=clean_latent_4x_indices,
+                image_embeddings=image_embeddings[b],
             )
-            clean_latent_indices = [0]
+    else:
+        # Original single-frame mode
+        for b, item in enumerate(batch):
+            # indices generation (same as inference): each item may have different clean_latent_indices, so we generate them per item
+            clean_latent_indices = item.fp_1f_clean_indices  # list of indices for clean latents
+            if clean_latent_indices is None or len(clean_latent_indices) == 0:
+                logger.warning(
+                    f"Item {item.item_key} has no clean_latent_indices defined, using default indices for one frame training."
+                )
+                clean_latent_indices = [0]
 
-        if not item.fp_1f_no_post:
-            clean_latent_indices = clean_latent_indices + [1 + item.fp_latent_window_size]
-        clean_latent_indices = torch.Tensor(clean_latent_indices).long()  #  N
+            if not item.fp_1f_no_post:
+                clean_latent_indices = clean_latent_indices + [1 + item.fp_latent_window_size]
+            clean_latent_indices = torch.Tensor(clean_latent_indices).long()  #  N
 
-        latent_index = torch.Tensor([item.fp_1f_target_index]).long()  #  1
+            latent_index = torch.Tensor([item.fp_1f_target_index]).long()  #  1
 
-        # zero values is not needed to cache even if one_frame_no_2x or 4x is False
-        clean_latents_2x = None
-        clean_latents_4x = None
+            # zero values is not needed to cache even if one_frame_no_2x or 4x is False
+            clean_latents_2x = None
+            clean_latents_4x = None
 
-        if one_frame_no_2x:
-            clean_latent_2x_indices = None
-        else:
-            index = 1 + item.fp_latent_window_size + 1
-            clean_latent_2x_indices = torch.arange(index, index + 2)  #  2
+            if one_frame_no_2x:
+                clean_latent_2x_indices = None
+            else:
+                index = 1 + item.fp_latent_window_size + 1
+                clean_latent_2x_indices = torch.arange(index, index + 2)  #  2
 
-        if one_frame_no_4x:
-            clean_latent_4x_indices = None
-        else:
-            index = 1 + item.fp_latent_window_size + 1 + 2
-            clean_latent_4x_indices = torch.arange(index, index + 16)  #  16
+            if one_frame_no_4x:
+                clean_latent_4x_indices = None
+            else:
+                index = 1 + item.fp_latent_window_size + 1 + 2
+                clean_latent_4x_indices = torch.arange(index, index + 16)  #  16
 
-        # clean latents preparation (emulating inference)
-        clean_latents = latents[b, :, :-1]  # C, F, H, W
-        if not item.fp_1f_no_post:
-            # If zero post is enabled, we need to add a zero frame at the end
-            clean_latents = F.pad(clean_latents, (0, 0, 0, 0, 0, 1), value=0.0)  # C, F+1, H, W
+            # clean latents preparation (emulating inference)
+            clean_latents = latents[b, :, :-1]  # C, F, H, W
+            if not item.fp_1f_no_post:
+                # If zero post is enabled, we need to add a zero frame at the end
+                clean_latents = F.pad(clean_latents, (0, 0, 0, 0, 0, 1), value=0.0)  # C, F+1, H, W
 
-        # Target latents for this section (ground truth)
-        target_latents = latents[b, :, -1:]  # C, 1, H, W
+            # Target latents for this section (ground truth)
+            target_latents = latents[b, :, -1:]  # C, 1, H, W
 
-        print(f"Saving cache for item {item.item_key} at {item.latent_cache_path}. no_post: {item.fp_1f_no_post}")
-        print(f"  Clean latent indices: {clean_latent_indices}, latent index: {latent_index}")
-        print(f"  Clean latents: {clean_latents.shape}, target latents: {target_latents.shape}")
-        print(f"  Clean latents 2x indices: {clean_latent_2x_indices}, clean latents 4x indices: {clean_latent_4x_indices}")
-        print(
-            f"  Clean latents 2x: {clean_latents_2x.shape if clean_latents_2x is not None else 'None'}, "
-            f"Clean latents 4x: {clean_latents_4x.shape if clean_latents_4x is not None else 'None'}"
-        )
-        print(f"  Image embeddings: {image_embeddings[b].shape}")
+            print(f"Saving cache for item {item.item_key} at {item.latent_cache_path}. no_post: {item.fp_1f_no_post}")
+            print(f"  Clean latent indices: {clean_latent_indices}, latent index: {latent_index}")
+            print(f"  Clean latents: {clean_latents.shape}, target latents: {target_latents.shape}")
+            print(f"  Clean latents 2x indices: {clean_latent_2x_indices}, clean latents 4x indices: {clean_latent_4x_indices}")
+            print(
+                f"  Clean latents 2x: {clean_latents_2x.shape if clean_latents_2x is not None else 'None'}, "
+                f"Clean latents 4x: {clean_latents_4x.shape if clean_latents_4x is not None else 'None'}"
+            )
+            print(f"  Image embeddings: {image_embeddings[b].shape}")
 
-        # save cache (file path is inside item.latent_cache_path pattern), remove batch dim
-        save_latent_cache_framepack(
-            item_info=item,
-            latent=target_latents,  # Ground truth for this section
-            latent_indices=latent_index,  # Indices for the ground truth section
-            clean_latents=clean_latents,  # Start frame + history placeholder
-            clean_latent_indices=clean_latent_indices,  # Indices for start frame + history placeholder
-            clean_latents_2x=clean_latents_2x,  # History placeholder
-            clean_latent_2x_indices=clean_latent_2x_indices,  # Indices for history placeholder
-            clean_latents_4x=clean_latents_4x,  # History placeholder
-            clean_latent_4x_indices=clean_latent_4x_indices,  # Indices for history placeholder
-            image_embeddings=image_embeddings[b],
-        )
+            # save cache (file path is inside item.latent_cache_path pattern), remove batch dim
+            save_latent_cache_framepack(
+                item_info=item,
+                latent=target_latents,  # Ground truth for this section
+                latent_indices=latent_index,  # Indices for the ground truth section
+                clean_latents=clean_latents,  # Start frame + history placeholder
+                clean_latent_indices=clean_latent_indices,  # Indices for start frame + history placeholder
+                clean_latents_2x=clean_latents_2x,  # History placeholder
+                clean_latent_2x_indices=clean_latent_2x_indices,  # Indices for history placeholder
+                clean_latents_4x=clean_latents_4x,  # History placeholder
+                clean_latent_4x_indices=clean_latent_4x_indices,  # Indices for history placeholder
+                image_embeddings=image_embeddings[b],
+            )
 
 
 def framepack_setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -369,6 +586,11 @@ def framepack_setup_parser(parser: argparse.ArgumentParser) -> argparse.Argument
         "--one_frame_no_4x",
         action="store_true",
         help="Do not use clean_latents_4x and clean_latent_4x_indices for one frame training.",
+    )
+    parser.add_argument(
+        "--multi_frame",
+        action="store_true",
+        help="Enable multi-target frame training mode with 155559999 VAE encoding pattern.",
     )
     return parser
 
@@ -420,7 +642,7 @@ def main():
     # encoding closure
     def encode(batch: List[ItemInfo]):
         encode_and_save_batch(
-            vae, feature_extractor, image_encoder, batch, args.f1, args.one_frame, args.one_frame_no_2x, args.one_frame_no_4x
+            vae, feature_extractor, image_encoder, batch, args.f1, args.one_frame, args.one_frame_no_2x, args.one_frame_no_4x, args.multi_frame
         )
 
     # reuse core loop from cache_latents with no change

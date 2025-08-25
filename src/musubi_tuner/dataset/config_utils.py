@@ -48,6 +48,7 @@ class ImageDatasetParams(BaseDatasetParams):
     fp_1f_clean_indices: Optional[Sequence[int]] = None
     fp_1f_target_index: Optional[int] = None
     fp_1f_no_post: Optional[bool] = False
+    fp_custom_indices: Optional[Sequence[int]] = None  # Multi-target indices for FramePack
     flux_kontext_no_resize_control: Optional[bool] = False  # if True, control images are not resized to target resolution
     qwen_image_edit_no_resize_control: Optional[bool] = False  # if True, control images are not resized to target resolution
     qwen_image_edit_control_resolution: Optional[Tuple[int, int]] = None  # if set, control images are resized to this resolution
@@ -120,6 +121,7 @@ class ConfigSanitizer:
         "fp_1f_clean_indices": [int],
         "fp_1f_target_index": int,
         "fp_1f_no_post": bool,
+        "fp_custom_indices": [int],
         "flux_kontext_no_resize_control": bool,
         "qwen_image_edit_no_resize_control": bool,
         "qwen_image_edit_control_resolution": functools.partial(__validate_and_convert_scalar_or_twodim.__func__, int),
@@ -311,6 +313,7 @@ def generate_dataset_group_by_blueprint(
         fp_1f_clean_indices: {dataset.fp_1f_clean_indices}
         fp_1f_target_index: {dataset.fp_1f_target_index}
         fp_1f_no_post: {dataset.fp_1f_no_post}
+        fp_custom_indices: {dataset.fp_custom_indices}
         flux_kontext_no_resize_control: {dataset.flux_kontext_no_resize_control}
         qwen_image_edit_no_resize_control: {dataset.qwen_image_edit_no_resize_control}
         qwen_image_edit_control_resolution: {dataset.qwen_image_edit_control_resolution}

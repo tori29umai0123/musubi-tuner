@@ -179,6 +179,7 @@ class ItemInfo:
         self.fp_1f_clean_indices: Optional[list[int]] = None  # indices of clean latents for 1f
         self.fp_1f_target_index: Optional[int] = None  # target index for 1f clean latents
         self.fp_1f_no_post: Optional[bool] = None  # whether to add zero values as clean latent post
+        self.fp_custom_indices: Optional[list[int]] = None  # Multi-target indices
 
     def __str__(self) -> str:
         return (
@@ -832,58 +833,103 @@ class ImageDirectoryDatasource(ImageDatasource):
         caption_extension: Optional[str] = None,
         control_directory: Optional[str] = None,
         control_count_per_image: int = 1,
+        multi_target: bool = False,
     ):
         super().__init__()
         self.image_directory = image_directory
         self.caption_extension = caption_extension
         self.control_directory = control_directory
         self.control_count_per_image = control_count_per_image
+        self.multi_target = multi_target
         self.current_idx = 0
 
         # glob images
         logger.info(f"glob images in {self.image_directory}")
-        self.image_paths = glob_images(self.image_directory)
-        logger.info(f"found {len(self.image_paths)} images")
+        all_image_paths = glob_images(self.image_directory)
+        logger.info(f"found {len(all_image_paths)} images")
+        
+        if self.multi_target:
+            # Group images by basename for multi-target mode
+            self.image_groups = {}
+            for image_path in all_image_paths:
+                basename = os.path.basename(image_path)
+                basename_no_ext = os.path.splitext(basename)[0]
+                
+                # Check if this has an index suffix (e.g., 01_1, 01_5, 01_9)
+                if '_' in basename_no_ext:
+                    parts = basename_no_ext.rsplit('_', 1)
+                    if len(parts) == 2 and parts[1].isdigit():
+                        base_key = parts[0]
+                        index = int(parts[1])
+                        if base_key not in self.image_groups:
+                            self.image_groups[base_key] = {}
+                        self.image_groups[base_key][index] = image_path
+                    else:
+                        # No index suffix, treat as single image
+                        self.image_groups[basename_no_ext] = {0: image_path}
+                else:
+                    # No underscore, treat as single image
+                    self.image_groups[basename_no_ext] = {0: image_path}
+            
+            # Convert groups to list of tuples for iteration
+            self.image_paths = []
+            for base_key, index_dict in self.image_groups.items():
+                # Sort by index and combine
+                sorted_indices = sorted(index_dict.keys())
+                paths = [index_dict[idx] for idx in sorted_indices]
+                self.image_paths.append((base_key, sorted_indices, paths))
+            
+            logger.info(f"Grouped into {len(self.image_paths)} multi-target groups")
+        else:
+            # Original single-target mode
+            self.image_paths = all_image_paths
 
         # glob control images if specified
         if self.control_directory is not None:
             logger.info(f"glob control images in {self.control_directory}")
             self.has_control = True
-            self.control_paths = {}
-            for image_path in self.image_paths:
-                image_basename = os.path.basename(image_path)
-                image_basename_no_ext = os.path.splitext(image_basename)[0]
-                potential_paths = glob.glob(os.path.join(self.control_directory, os.path.splitext(image_basename)[0] + "*.*"))
-                if potential_paths:
-                    # sort by the digits (`_0000`) suffix, prefer the one without the suffix
-                    def sort_key(path):
-                        basename = os.path.basename(path)
-                        basename_no_ext = os.path.splitext(basename)[0]
-                        if image_basename_no_ext == basename_no_ext:  # prefer the one without suffix
-                            return 0
-                        digits_suffix = basename_no_ext.rsplit("_", 1)[-1]
-                        if not digits_suffix.isdigit():
-                            raise ValueError(f"Invalid digits suffix in {basename_no_ext}")
-                        return int(digits_suffix) + 1
+            
+            if self.multi_target:
+                # Multi-target mode: control images are based on basename
+                # No need to build control_paths dict, will be handled in get_image_data
+                logger.info(f"Multi-target mode: control images will be found by basename")
+            else:
+                # Original single-target mode
+                self.control_paths = {}
+                for image_path in self.image_paths:
+                    image_basename = os.path.basename(image_path)
+                    image_basename_no_ext = os.path.splitext(image_basename)[0]
+                    potential_paths = glob.glob(os.path.join(self.control_directory, os.path.splitext(image_basename)[0] + "*.*"))
+                    if potential_paths:
+                        # sort by the digits (`_0000`) suffix, prefer the one without the suffix
+                        def sort_key(path):
+                            basename = os.path.basename(path)
+                            basename_no_ext = os.path.splitext(basename)[0]
+                            if image_basename_no_ext == basename_no_ext:  # prefer the one without suffix
+                                return 0
+                            digits_suffix = basename_no_ext.rsplit("_", 1)[-1]
+                            if not digits_suffix.isdigit():
+                                raise ValueError(f"Invalid digits suffix in {basename_no_ext}")
+                            return int(digits_suffix) + 1
 
-                    potential_paths.sort(key=sort_key)
-                    if len(potential_paths) < control_count_per_image:
-                        logger.error(
-                            f"Not enough control images for {image_path}: found {len(potential_paths)}, expected {control_count_per_image}"
-                        )
-                        raise ValueError(
-                            f"Not enough control images for {image_path}: found {len(potential_paths)}, expected {control_count_per_image}"
-                        )
+                        potential_paths.sort(key=sort_key)
+                        if len(potential_paths) < control_count_per_image:
+                            logger.error(
+                                f"Not enough control images for {image_path}: found {len(potential_paths)}, expected {control_count_per_image}"
+                            )
+                            raise ValueError(
+                                f"Not enough control images for {image_path}: found {len(potential_paths)}, expected {control_count_per_image}"
+                            )
 
-                    # take the first `control_count_per_image` paths
-                    self.control_paths[image_path] = potential_paths[:control_count_per_image]
-            logger.info(f"found {len(self.control_paths)} matching control images")
+                        # take the first `control_count_per_image` paths
+                        self.control_paths[image_path] = potential_paths[:control_count_per_image]
+                logger.info(f"found {len(self.control_paths)} matching control images")
 
-            missing_controls = len(self.image_paths) - len(self.control_paths)
-            if missing_controls > 0:
-                missing_control_paths = set(self.image_paths) - set(self.control_paths.keys())
-                logger.error(f"Could not find matching control images for {missing_controls} images: {missing_control_paths}")
-                raise ValueError(f"Could not find matching control images for {missing_controls} images")
+                missing_controls = len(self.image_paths) - len(self.control_paths)
+                if missing_controls > 0:
+                    missing_control_paths = set(self.image_paths) - set(self.control_paths.keys())
+                    logger.error(f"Could not find matching control images for {missing_controls} images: {missing_control_paths}")
+                    raise ValueError(f"Could not find matching control images for {missing_controls} images")
 
     def is_indexable(self):
         return True
@@ -891,29 +937,101 @@ class ImageDirectoryDatasource(ImageDatasource):
     def __len__(self):
         return len(self.image_paths)
 
-    def get_image_data(self, idx: int) -> tuple[str, Image.Image, str, Optional[Image.Image]]:
-        image_path = self.image_paths[idx]
-        image = Image.open(image_path).convert("RGB")
-
-        _, caption = self.get_caption(idx)
-
-        controls = None
-        if self.has_control:
-            controls = []
-            for control_path in self.control_paths[image_path]:
-                control = Image.open(control_path)
-                if control.mode != "RGB" and control.mode != "RGBA":
-                    control = control.convert("RGB")
-                controls.append(control)
-
-        return image_path, image, caption, controls
+    def get_image_data(self, idx: int) -> tuple[str, Image.Image, str, Optional[list[Image.Image]]]:
+        if self.multi_target:
+            # Multi-target mode: process group of images
+            base_key, indices, paths = self.image_paths[idx]
+            
+            # Load all target images
+            images = []
+            for path in paths:
+                img = Image.open(path).convert("RGB")
+                images.append(img)
+            
+            # Use first image as main image (for compatibility)
+            image = images[0] if images else Image.new('RGB', (512, 512))
+            
+            # Store multi-target info
+            image.multi_target_images = images
+            image.multi_target_indices = indices
+            
+            # Get caption using base key
+            caption_path = os.path.join(self.image_directory, base_key + self.caption_extension) if self.caption_extension else ""
+            if os.path.exists(caption_path):
+                with open(caption_path, "r", encoding="utf-8") as f:
+                    caption = f.read().strip()
+            else:
+                caption = ""
+            
+            # Get control image using base key
+            controls = None
+            if self.has_control:
+                controls = []
+                # Look for control image with base key (e.g., 01.png in controls/)
+                control_patterns = glob.glob(os.path.join(self.control_directory, base_key + ".*"))
+                if control_patterns:
+                    # Filter out files with index suffix
+                    valid_controls = []
+                    for cp in control_patterns:
+                        cp_basename = os.path.basename(cp)
+                        cp_basename_no_ext = os.path.splitext(cp_basename)[0]
+                        if cp_basename_no_ext == base_key:  # Exact match, no suffix
+                            valid_controls.append(cp)
+                    
+                    if valid_controls:
+                        control_path = valid_controls[0]
+                        control = Image.open(control_path)
+                        if control.mode != "RGB" and control.mode != "RGBA":
+                            control = control.convert("RGB")
+                        controls.append(control)
+                    else:
+                        logger.warning(f"No control image found for base key {base_key}")
+                else:
+                    logger.warning(f"No control image found for base key {base_key}")
+            
+            # Use first path as item key
+            item_key = paths[0] if paths else base_key
+            return item_key, image, caption, controls
+        else:
+            # Original single-target mode
+            image_path = self.image_paths[idx]
+            image = Image.open(image_path).convert("RGB")
+            
+            _, caption = self.get_caption(idx)
+            
+            controls = None
+            if self.has_control:
+                controls = []
+                for control_path in self.control_paths.get(image_path, []):
+                    control = Image.open(control_path)
+                    if control.mode != "RGB" and control.mode != "RGBA":
+                        control = control.convert("RGB")
+                    controls.append(control)
+            
+            return image_path, image, caption, controls
 
     def get_caption(self, idx: int) -> tuple[str, str]:
-        image_path = self.image_paths[idx]
-        caption_path = os.path.splitext(image_path)[0] + self.caption_extension if self.caption_extension else ""
-        with open(caption_path, "r", encoding="utf-8") as f:
-            caption = f.read().strip()
-        return image_path, caption
+        if self.multi_target:
+            # Multi-target mode: use base key for caption
+            base_key, _, paths = self.image_paths[idx]
+            caption_path = os.path.join(self.image_directory, base_key + self.caption_extension) if self.caption_extension else ""
+            if os.path.exists(caption_path):
+                with open(caption_path, "r", encoding="utf-8") as f:
+                    caption = f.read().strip()
+            else:
+                caption = ""
+            item_key = paths[0] if paths else base_key
+            return item_key, caption
+        else:
+            # Original single-target mode
+            image_path = self.image_paths[idx]
+            caption_path = os.path.splitext(image_path)[0] + self.caption_extension if self.caption_extension else ""
+            if os.path.exists(caption_path):
+                with open(caption_path, "r", encoding="utf-8") as f:
+                    caption = f.read().strip()
+            else:
+                caption = ""
+            return image_path, caption
 
     def __iter__(self):
         self.current_idx = 0
@@ -1365,11 +1483,29 @@ class BaseDataset(torch.utils.data.Dataset):
         """
         w, h = item_info.original_size
         basename = os.path.splitext(os.path.basename(item_info.item_key))[0]
+        
+        # For multi-target mode, remove index suffix from basename
+        if hasattr(self, 'fp_custom_indices') and self.fp_custom_indices is not None and len(self.fp_custom_indices) > 1:
+            # Check if basename has index suffix (e.g., 01_1 -> 01)
+            if '_' in basename:
+                parts = basename.rsplit('_', 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    basename = parts[0]  # Use base pattern without index
+        
         assert self.cache_directory is not None, "cache_directory is required / cache_directoryは必須です"
         return os.path.join(self.cache_directory, f"{basename}_{w:04d}x{h:04d}_{self.architecture}.safetensors")
 
     def get_text_encoder_output_cache_path(self, item_info: ItemInfo) -> str:
         basename = os.path.splitext(os.path.basename(item_info.item_key))[0]
+        
+        # For multi-target mode, remove index suffix from basename
+        if hasattr(self, 'fp_custom_indices') and self.fp_custom_indices is not None and len(self.fp_custom_indices) > 1:
+            # Check if basename has index suffix (e.g., 01_1 -> 01)
+            if '_' in basename:
+                parts = basename.rsplit('_', 1)
+                if len(parts) == 2 and parts[1].isdigit():
+                    basename = parts[0]  # Use base pattern without index
+        
         assert self.cache_directory is not None, "cache_directory is required / cache_directoryは必須です"
         return os.path.join(self.cache_directory, f"{basename}_{self.architecture}_te.safetensors")
 
@@ -1486,6 +1622,7 @@ class ImageDataset(BaseDataset):
         fp_1f_clean_indices: Optional[list[int]] = None,
         fp_1f_target_index: Optional[int] = None,
         fp_1f_no_post: Optional[bool] = False,
+        fp_custom_indices: Optional[list[int]] = None,  # Multi-target indices
         flux_kontext_no_resize_control: Optional[bool] = False,
         qwen_image_edit_no_resize_control: Optional[bool] = False,
         qwen_image_edit_control_resolution: Optional[Tuple[int, int]] = None,
@@ -1510,6 +1647,7 @@ class ImageDataset(BaseDataset):
         self.fp_1f_clean_indices = fp_1f_clean_indices
         self.fp_1f_target_index = fp_1f_target_index
         self.fp_1f_no_post = fp_1f_no_post
+        self.fp_custom_indices = fp_custom_indices  # Multi-target indices
         self.flux_kontext_no_resize_control = flux_kontext_no_resize_control
         self.qwen_image_edit_no_resize_control = qwen_image_edit_no_resize_control
         self.qwen_image_edit_control_resolution = qwen_image_edit_control_resolution
@@ -1519,8 +1657,10 @@ class ImageDataset(BaseDataset):
             control_count_per_image = len(fp_1f_clean_indices)
 
         if image_directory is not None:
+            # Check if multi-target mode based on fp_custom_indices
+            multi_target = self.fp_custom_indices is not None and len(self.fp_custom_indices) > 1
             self.datasource = ImageDirectoryDatasource(
-                image_directory, caption_extension, control_directory, control_count_per_image
+                image_directory, caption_extension, control_directory, control_count_per_image, multi_target
             )
         elif image_jsonl_file is not None:
             self.datasource = ImageJsonlDatasource(image_jsonl_file, control_count_per_image)
@@ -1567,12 +1707,28 @@ class ImageDataset(BaseDataset):
                         break  # submit batch if possible
 
                 for future in completed_futures:
-                    original_size, item_key, image, caption, controls = future.result()
+                    result = future.result()
+                    original_size, item_key, image_data, caption, controls = result
+                    
+                    # Extract multi-target info if available
+                    multi_target_contents = None
+                    multi_target_indices = None
+                    if isinstance(image_data, tuple) and len(image_data) == 3:
+                        # Unpacked multi-target data
+                        image, multi_target_contents, multi_target_indices = image_data
+                    else:
+                        image = image_data
+                    
                     bucket_height, bucket_width = image.shape[:2]
                     bucket_reso = (bucket_width, bucket_height)
 
                     item_info = ItemInfo(item_key, caption, original_size, bucket_reso, content=image)
                     item_info.latent_cache_path = self.get_latent_cache_path(item_info)
+                    
+                    # Store multi-target contents if available
+                    if multi_target_contents:
+                        item_info.multi_target_contents = multi_target_contents
+                        item_info.multi_target_indices = multi_target_indices
 
                     # for VLM, which require image in addition to text, like Qwen-Image-Edit
                     item_info.text_encoder_output_cache_path = self.get_text_encoder_output_cache_path(item_info)
@@ -1581,6 +1737,7 @@ class ImageDataset(BaseDataset):
                     item_info.fp_1f_clean_indices = self.fp_1f_clean_indices
                     item_info.fp_1f_target_index = self.fp_1f_target_index
                     item_info.fp_1f_no_post = self.fp_1f_no_post
+                    item_info.fp_custom_indices = self.fp_custom_indices  # Multi-target indices
 
                     if self.architecture == ARCHITECTURE_FRAMEPACK or self.architecture == ARCHITECTURE_WAN:
                         # we need to split the bucket with latent window size and optional 1f clean indices, zero post
@@ -1626,9 +1783,28 @@ class ImageDataset(BaseDataset):
                 image_key, image, caption, controls = op()
                 image: Image.Image
                 image_size = image.size
+                
+                # Check for multi-target images
+                multi_target_images = None
+                multi_target_indices = None
+                if hasattr(image, 'multi_target_images'):
+                    multi_target_images = image.multi_target_images
+                    multi_target_indices = image.multi_target_indices
 
                 bucket_reso = buckset_selector.get_bucket_resolution(image_size)
-                image = resize_image_to_bucket(image, bucket_reso)  # returns np.ndarray
+                
+                # Resize main image
+                image_np = resize_image_to_bucket(image, bucket_reso)  # returns np.ndarray
+                
+                # For multi-target, resize all target images and store them
+                resized_targets = None
+                if multi_target_images:
+                    resized_targets = []
+                    for target_img in multi_target_images:
+                        resized_target = resize_image_to_bucket(target_img, bucket_reso)
+                        resized_targets.append(resized_target)
+                
+                image = image_np
 
                 resized_controls = None
                 if controls is not None:
@@ -1653,7 +1829,11 @@ class ImageDataset(BaseDataset):
                             resized_control = resize_image_to_bucket(control, bucket_reso)
                             resized_controls.append(resized_control)
 
-                return image_size, image_key, image, caption, resized_controls
+                # Return with multi-target info if available
+                if resized_targets:
+                    return image_size, image_key, (image, resized_targets, multi_target_indices), caption, resized_controls
+                else:
+                    return image_size, image_key, image, caption, resized_controls
 
             future = executor.submit(fetch_and_resize, fetch_op)
             futures.append(future)

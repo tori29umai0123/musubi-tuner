@@ -28,8 +28,31 @@ def encode_and_save_batch(
     text_encoder2: CLIPTextModel,
     batch: list[ItemInfo],
     device: torch.device,
+    multi_frame: bool = False,
 ):
-    prompts = [item.caption for item in batch]
+    if multi_frame:
+        # Multi-frame mode: process only the first target index from each basename
+        # Group items by basename to avoid duplicate processing
+        basename_to_item = {}
+        for item in batch:
+            if hasattr(item, 'multi_target_indices') and item.multi_target_indices:
+                # Multi-target item: use basename without index
+                basename = item.item_key.rsplit('_', 1)[0] if '_' in item.item_key else item.item_key
+                if basename not in basename_to_item:
+                    basename_to_item[basename] = item
+            else:
+                # Single item: process normally
+                basename_to_item[item.item_key] = item
+        
+        # Process only unique basenames (first target index only)
+        items_to_process = list(basename_to_item.values())
+        prompts = [item.caption for item in items_to_process]
+        
+        print(f"Multi-frame mode: processing {len(items_to_process)} unique basenames from {len(batch)} items")
+    else:
+        # Normal mode: process all items
+        items_to_process = batch
+        prompts = [item.caption for item in batch]
 
     # encode prompt
     # FramePack's encode_prompt_conds only supports single prompt, so we need to encode each prompt separately
@@ -48,7 +71,7 @@ def encode_and_save_batch(
 
     # save prompt cache
     for item, llama_vec, llama_attention_mask, clip_l_pooler in zip(
-        batch, list_of_llama_vec, list_of_llama_attention_mask, list_of_clip_l_pooler
+        items_to_process, list_of_llama_vec, list_of_llama_attention_mask, list_of_clip_l_pooler
     ):
         # save llama_vec and clip_l_pooler to cache
         save_text_encoder_output_cache_framepack(item, llama_vec, llama_attention_mask, clip_l_pooler)
@@ -62,6 +85,11 @@ def main():
 
     device = args.device if args.device is not None else "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device)
+
+    # Check multi_frame mode
+    multi_frame = getattr(args, 'multi_frame', False)
+    if multi_frame:
+        logger.info("Multi-frame mode enabled: processing only first target index per basename")
 
     # Load dataset config
     blueprint_generator = BlueprintGenerator(ConfigSanitizer())
@@ -84,7 +112,7 @@ def main():
     logger.info("Encoding with Text Encoders")
 
     def encode_for_text_encoder(batch: list[ItemInfo]):
-        encode_and_save_batch(tokenizer1, text_encoder1, tokenizer2, text_encoder2, batch, device)
+        encode_and_save_batch(tokenizer1, text_encoder1, tokenizer2, text_encoder2, batch, device, multi_frame)
 
     cache_text_encoder_outputs.process_text_encoder_batches(
         args.num_workers,
@@ -104,6 +132,7 @@ def framepack_setup_parser(parser: argparse.ArgumentParser) -> argparse.Argument
     parser.add_argument("--text_encoder1", type=str, required=True, help="Text Encoder 1 directory")
     parser.add_argument("--text_encoder2", type=str, required=True, help="Text Encoder 2 directory")
     parser.add_argument("--fp8_llm", action="store_true", help="use fp8 for Text Encoder 1 (LLM)")
+    parser.add_argument("--multi_frame", action="store_true", help="multi-frame mode: process only first target index per basename")
     return parser
 
 
